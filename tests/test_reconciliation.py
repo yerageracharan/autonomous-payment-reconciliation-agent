@@ -117,6 +117,68 @@ def test_search_transactions_validates_inputs_and_caps_results(monkeypatch):
     assert len(result["records"]) == 100
 
 
+def _one_chain(invoice_amount, gateway_amount, bank_amount, gateway_date="2026-01-01", bank_date="2026-01-02"):
+    bank = pd.DataFrame([{"bank_transaction_id": "B1", "reference": "G1", "transaction_date": bank_date,
+                          "amount": bank_amount, "currency": "USD"}])
+    gateway = pd.DataFrame([{"gateway_transaction_id": "G1", "invoice_number": "I1", "created_at": gateway_date,
+                             "amount": gateway_amount, "currency": "USD", "status": "succeeded"}])
+    invoices = pd.DataFrame([{"invoice_id": "I1", "invoice_number": "I1", "invoice_date": "2026-01-01",
+                              "amount": invoice_amount, "currency": "USD"}])
+    return bank, gateway, invoices
+
+
+@pytest.mark.parametrize("invoice_amount, gateway_amount", [
+    ("100.00", "100.01"), ("100.01", "100.00"), ("0.10", "0.11"), ("1234567.89", "1234567.90"),
+])
+def test_difference_exactly_at_tolerance_matches(invoice_amount, gateway_amount):
+    # 100.01 - 100.00 is 0.010000000000005116 in binary floats, which used to exceed a 0.01 tolerance.
+    bank, gateway, invoices = _one_chain(invoice_amount, gateway_amount, gateway_amount)
+    result = run_reconciliation(bank, gateway, invoices, amount_tolerance=0.01)
+    stages = {m["stage"]: m["match_method"] for m in result["matches"]}
+    assert stages.get("invoice_to_gateway") == "reference_amount_date"
+    assert not any(e["type"] == "invoice_payment_amount_mismatch" for e in result["exceptions"])
+
+
+def test_difference_just_over_tolerance_is_a_mismatch():
+    bank, gateway, invoices = _one_chain("100.00", "100.02", "100.02")
+    result = run_reconciliation(bank, gateway, invoices, amount_tolerance=0.01)
+    mismatch = [e for e in result["exceptions"] if e["type"] == "invoice_payment_amount_mismatch"]
+    assert len(mismatch) == 1
+    assert mismatch[0]["difference"] == 0.02
+
+
+def test_zero_tolerance_requires_exact_cents():
+    bank, gateway, invoices = _one_chain("19.99", "19.99", "19.99")
+    result = run_reconciliation(bank, gateway, invoices, amount_tolerance=0)
+    assert {m["stage"] for m in result["matches"]} == {"invoice_to_gateway", "gateway_to_bank"}
+
+
+@pytest.mark.parametrize("gateway_date, bank_date", [(None, "2026-01-02"), ("2026-01-01", None), ("not a date", None)])
+def test_missing_date_is_flagged_not_auto_matched(gateway_date, bank_date):
+    bank, gateway, invoices = _one_chain("100", "100", "100", gateway_date=gateway_date, bank_date=bank_date)
+    result = run_reconciliation(bank, gateway, invoices)
+    assert not any(m["stage"] == "gateway_to_bank" for m in result["matches"])
+    review = [e for e in result["exceptions"] if e["type"] == "missing_date_review" and e["source"] == "bank"]
+    assert len(review) == 1
+    assert review[0]["severity"] == "high"
+    assert review[0]["related_record"]["transaction_id"] == "G1"
+    # The flagged bank row is held for review, not also reported as an unmatched bank entry.
+    assert not any(e["type"] == "bank_entry_unmatched" for e in result["exceptions"])
+
+
+def test_dated_reference_match_wins_over_undated_one():
+    bank = pd.DataFrame([
+        {"bank_transaction_id": "B-UNDATED", "reference": "G1", "transaction_date": None, "amount": 100, "currency": "USD"},
+        {"bank_transaction_id": "B-DATED", "reference": "G1", "transaction_date": "2026-01-02", "amount": 100, "currency": "USD"},
+    ])
+    _, gateway, invoices = _one_chain("100", "100", "100")
+    result = run_reconciliation(bank, gateway, invoices)
+    bank_matches = [m for m in result["matches"] if m["stage"] == "gateway_to_bank"]
+    assert len(bank_matches) == 1
+    assert bank_matches[0]["bank"]["transaction_id"] == "B-DATED"
+    assert not any(e["type"] == "missing_date_review" for e in result["exceptions"])
+
+
 def test_search_transactions_blank_query_is_empty(monkeypatch):
     import service
 

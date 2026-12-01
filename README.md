@@ -353,6 +353,10 @@ For example, with a tolerance of 0.01:
 - Difference of $0.01 — within tolerance.
 - Difference of $0.50 — outside tolerance.
 
+Amounts are compared as exact two-decimal values, not binary floats, so a difference of exactly the tolerance (for example 100.01 vs 100.00 at 0.01) is always treated as within tolerance.
+
+**Missing or unreadable dates** never satisfy the date rule. If two records share a reference but either date is blank or cannot be parsed, the engine does not auto-match them. It raises a high-severity `missing_date_review` exception so a person can check the original records.
+
 These are matching settings, not permission to ignore real financial differences. Choose them based on the business process.
 
 # 10. Explore the Exceptions tab
@@ -385,8 +389,10 @@ You can also download the exceptions as a CSV file and download the reconciliati
 | `unpaid_invoice` | An invoice could not be matched to a gateway payment |
 | `invoice_payment_amount_mismatch` | The invoice and payment amounts differ |
 | `unallocated_payment` | A gateway payment could not be matched to an invoice |
-| `unmatched_bank_transaction` | A bank transaction could not be matched to a gateway record |
-| `gateway_bank_amount_mismatch` | The gateway and bank amounts differ |
+| `gateway_not_in_bank` | A gateway payment was not found in the bank records |
+| `bank_entry_unmatched` | A bank transaction could not be matched to a gateway record |
+| `bank_settlement_amount_mismatch` | The gateway and bank amounts differ |
+| `missing_date_review` | References match, but a date is missing or unreadable, so the records were not auto-matched |
 | `possible_duplicate` | Two or more records look suspiciously similar |
 | `refund_review` | A refund-like gateway entry needs checking |
 

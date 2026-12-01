@@ -6,6 +6,7 @@ resulting evidence through the MCP tools exposed by mcp_server.py.
 """
 from __future__ import annotations
 
+from decimal import Decimal
 from typing import Any
 import math
 import re
@@ -75,6 +76,15 @@ def _date_distance_days(a: Any, b: Any) -> int | None:
     return abs((a.date() - b.date()).days)
 
 
+def _money(value: Any) -> Decimal:
+    """Exact two-decimal money value; avoids binary-float drift such as 100.01 - 100.00 > 0.01."""
+    return Decimal(str(round(float(value), 2)))
+
+
+def _within_tolerance(a: Any, b: Any, tolerance: float) -> bool:
+    return abs(_money(a) - _money(b)) <= Decimal(str(tolerance))
+
+
 def _same_currency(a: Any, b: Any) -> bool:
     return str(a or "USD").upper() == str(b or "USD").upper()
 
@@ -99,7 +109,7 @@ def _as_record(row: pd.Series | dict[str, Any]) -> dict[str, Any]:
 def _exception(kind: str, severity: str, source: str, row: pd.Series, message: str,
                expected: float | None = None, actual: float | None = None,
                related: dict[str, Any] | None = None) -> dict[str, Any]:
-    delta = None if expected is None or actual is None else round(float(actual) - float(expected), 2)
+    delta = None if expected is None or actual is None else float(_money(actual) - _money(expected))
     return {
         "exception_id": "EX-" + uuid.uuid4().hex[:8].upper(),
         "type": kind, "severity": severity, "source": source,
@@ -122,20 +132,28 @@ def _find_candidate(source_row: pd.Series, candidates: pd.DataFrame, used: set[i
                         and _same_currency(source_row["currency"], r["currency"]), axis=1)
     ] if source_row["reference"] else available.iloc[0:0]
     if not ref_matches.empty:
-        ranked = []
+        dated, undated = [], []
         for idx, candidate in ref_matches.iterrows():
             days = _date_distance_days(source_row["date"], candidate["date"])
-            ranked.append((999 if days is None else days, idx, candidate))
-        ranked.sort(key=lambda x: x[0])
-        days, idx, candidate = ranked[0]
-        if days <= date_tolerance_days or days == 999:
-            if abs(float(source_row["amount"]) - float(candidate["amount"])) <= amount_tolerance:
+            if days is None:
+                undated.append((idx, candidate))
+            else:
+                dated.append((days, idx, candidate))
+        dated.sort(key=lambda x: x[0])
+        if dated and dated[0][0] <= date_tolerance_days:
+            _, idx, candidate = dated[0]
+            if _within_tolerance(source_row["amount"], candidate["amount"], amount_tolerance):
                 return int(idx), "reference_amount_date", candidate
             return int(idx), "reference_amount_mismatch", candidate
+        if undated:
+            # A reference match without a usable date on either side cannot satisfy the date rule.
+            # Hold it for human review instead of auto-matching it.
+            idx, candidate = undated[0]
+            return int(idx), "reference_missing_date", candidate
     amount_matches = available[
         available.apply(lambda r: _same_currency(source_row["currency"], r["currency"])
                         and pd.notna(source_row["amount"]) and pd.notna(r["amount"])
-                        and abs(float(source_row["amount"]) - float(r["amount"])) <= amount_tolerance, axis=1)
+                        and _within_tolerance(source_row["amount"], r["amount"], amount_tolerance), axis=1)
     ]
     ranked = []
     for idx, candidate in amount_matches.iterrows():
@@ -217,6 +235,12 @@ def run_reconciliation(bank: pd.DataFrame, gateway: pd.DataFrame, invoices: pd.D
                                          "Gateway payment reference matches the invoice, but the amount differs.",
                                          expected=float(invoice["amount"]), actual=float(candidate["amount"]),
                                          related=_as_record(invoice)))
+        elif reason == "reference_missing_date":
+            exceptions.append(_exception("missing_date_review", "high", "gateway", candidate,
+                                         "Gateway payment reference matches the invoice, but a date is missing or "
+                                         "unreadable, so the date rule cannot be checked. Not auto-matched.",
+                                         expected=float(invoice["amount"]), actual=float(candidate["amount"]),
+                                         related=_as_record(invoice)))
         else:
             matches.append({"stage": "invoice_to_gateway", "match_method": reason,
                             "invoice": _as_record(invoice), "gateway": _as_record(candidate)})
@@ -244,6 +268,12 @@ def run_reconciliation(bank: pd.DataFrame, gateway: pd.DataFrame, invoices: pd.D
         if reason == "reference_amount_mismatch":
             exceptions.append(_exception("bank_settlement_amount_mismatch", "high", "bank", candidate,
                                          "Bank reference matches the gateway transaction, but the settled amount differs.",
+                                         expected=float(gateway_row["amount"]), actual=float(candidate["amount"]),
+                                         related=_as_record(gateway_row)))
+        elif reason == "reference_missing_date":
+            exceptions.append(_exception("missing_date_review", "high", "bank", candidate,
+                                         "Bank reference matches the gateway transaction, but a date is missing or "
+                                         "unreadable, so the date rule cannot be checked. Not auto-matched.",
                                          expected=float(gateway_row["amount"]), actual=float(candidate["amount"]),
                                          related=_as_record(gateway_row)))
         else:
